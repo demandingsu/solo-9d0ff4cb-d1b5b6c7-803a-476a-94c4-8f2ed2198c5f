@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# 运行时 SQLite 数据（Compose 用命名卷 /app/data）
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 本地环境
+.env
+.DS_Store

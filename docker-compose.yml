@@ -1,0 +1,33 @@
+services:
+  netlabel-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: netlabel-api:1.0.0
+    container_name: netlabel-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 库文件放在命名卷里，容器重建数据不丢
+      NETLABEL_DB: /app/data/netlabel.db
+      # 首次启动自动写入一套演示空称与现用签，打开 /docs 即可演示
+      NETLABEL_SEED_DEMO: "1"
+      # 允许 POST /api/admin/reset 一键重置演示数据（仅演示用途）
+      NETLABEL_ENABLE_ADMIN: "1"
+    volumes:
+      - netlabel-data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5); sys.exit(0 if r.status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 6
+
+volumes:
+  netlabel-data:
+    name: netlabel-data
