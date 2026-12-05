@@ -3,11 +3,13 @@
 分装台有些筐和内托已经装果，只剩**成套空称记录**。本服务把每条空称记录建模为
 线性方程，精确求解“某箱所用筐托组合”的空重是否**唯一可算、为正、且不超过毛重**，
 满足才出净重签；空称更正后自动核对全部受影响的签并换签，算不出有效净重的箱子
-列入换签清单并标记 **待复秤**。
+列入换签清单并标记 **待复秤**。并箱时把两个半箱倒入新箱：登记时按现用签的精确
+净重核对新箱与两原箱合计之差是否在允差内，两原箱退出、旧签留档；之后查单再用
+当前空称按并箱时的筐托/毛重复核三箱净重。
 
 - 技术栈：FastAPI 0.115 · Pydantic v2 · SQLite（标准库 `sqlite3`）· 精确有理数运算（`fractions.Fraction` + RREF）
 - 启动：`docker compose up --build`，然后打开 **http://localhost:8000/docs**
-- 端到端剧本：`bash scripts/demo.sh`（47 项断言，可重复执行，会先重置演示数据）
+- 端到端剧本：`bash scripts/demo.sh`（87 项断言，可重复执行，会先重置演示数据）
 
 ---
 
@@ -67,6 +69,22 @@ T = Σ_{item ∈ target} w_item
 （`not_unique / not_positive / exceeds_gross / system_inconsistent`）。
 `?history=true` 可看全部事件流水。
 
+**并箱** `POST /api/merges`：分装员把两个半箱的果倒进一个新箱，给新箱出签后再登记并箱。
+
+- 入参：两个原箱号、一个新箱号（三个箱号必须互不相同）、净重允差（克）、可选备注；
+- **登记核对**：按登记时现用签的**精确净重**核对，`|新箱净重 − (原箱1 + 原箱2)| ≤ 允差`；
+- **前提**：三个箱都必须有现用签；每个箱号只能参与一次并箱；已退出的原箱号不能再出签
+  （`409 box_exited`），也不能再参与并箱；
+- **成功**：保存登记时三个签号/净重/筐托/毛重快照；两原箱退出（旧签 `is_current=0` 留档，
+  箱号登记在 `box_exits`），新箱保留现用签；
+- **失败整单退回**：任一条件不满足（无现用签、超差、箱号重复/已参与、已退出）→
+  `422/409`，库不发生变化，此前的签和并箱单照旧；
+- **查单复核** `GET /api/merges/{id}`：用**当前空称** + 并箱时的**筐托、毛重**重算三箱净重；
+  算不出有效净重（`not_unique / not_positive / exceeds_gross / system_inconsistent`）
+  或与合计超差（`net_mismatch`）→ 状态 `pending_review`（待复核）。待复核单仍可回查
+  原单三签快照，两原箱**保持退出**；空称更正并复核通过后自动恢复 `merged`。
+  空称新增/更正/删除时，全部并箱单会顺带复核，状态变化写入 `merge_recheck_events`。
+
 ---
 
 ## 2. API 一览（交互式文档见 `/docs`）
@@ -92,6 +110,10 @@ T = Σ_{item ∈ target} w_item
 | GET | `/api/boxes/{box_no}/label` | 该箱当前唯一认的签；无有效签时返回 `pending_reweigh` |
 | GET | `/api/relabel-list?history=&box_no=` | **换签清单**（每箱最新变化 + 待复秤） |
 | POST | `/api/relabel/reconcile` | 立即幂等跑一遍全量核对 |
+| POST | `/api/merges` | **登记并箱**：两原箱 + 新箱 + 净重允差；条件不满足整单退回 |
+| GET | `/api/merges?box_no=&status=` | 并箱单列表（含当前复核结果） |
+| GET | `/api/merges/{id}` | 查并箱单：用当前空称 + 并箱时筐托/毛重复核三箱净重 |
+| POST | `/api/merges/{id}/recheck` | 立即幂等复核并箱单 |
 | GET | `/api/stats` | 库内计数 |
 | POST | `/api/admin/reset` | 清空并重建演示数据（需 `NETLABEL_ENABLE_ADMIN=1`） |
 | POST | `/api/admin/wipe` | 清空回到空库（需同上开关） |
@@ -105,7 +127,9 @@ T = Σ_{item ∈ target} w_item
 
 常见 `code`：`tare_conflict`(409)、`tare_not_unique`(422)、`tare_not_positive`(422)、
 `tare_exceeds_gross`(422)、`tare_record_not_found`(404)、`label_not_found`(404)、
-`box_not_found`(404)、`empty_patch`(400)、`admin_disabled`(404)。
+`box_not_found`(404)、`empty_patch`(400)、`admin_disabled`(404)、
+`box_exited`(409)、`box_already_merged`(409)、`merge_label_missing`(422)、
+`merge_net_mismatch`(422)、`merge_not_found`(404)。
 Pydantic 入参校验失败为 FastAPI 默认 422。
 
 ### 快速 curl 示例
@@ -123,6 +147,12 @@ curl -s -X PATCH localhost:8000/api/tare-records/1 -H 'Content-Type: application
 # 4) 换签清单 / 某箱当前签
 curl -s localhost:8000/api/relabel-list | python3 -m json.tool
 curl -s localhost:8000/api/boxes/BX-001/label | python3 -m json.tool
+# 5) 并箱：先让新箱出签，再登记两原箱并入（允差 10g），最后按单号查重复核
+curl -s localhost:8000/api/labels -H 'Content-Type: application/json' \
+  -d '{"box_no":"BX-3000","items":["K1","T1"],"gross_grams":20700}'
+curl -s localhost:8000/api/merges -H 'Content-Type: application/json' \
+  -d '{"source_box_nos":["BX-001","BX-002"],"new_box_no":"BX-3000","net_tolerance_grams":10}'
+curl -s localhost:8000/api/merges/1 | python3 -m json.tool
 ```
 
 ---
@@ -178,11 +208,11 @@ NETLABEL_SEED_DEMO=1 NETLABEL_ENABLE_ADMIN=1 \
 > Dockerfile 依赖与本地实测环境完全一致。应用本身用同版本依赖的 uvicorn 做了
 > 真实 HTTP 实测，并用 pytest + TestClient 做了回归。
 
-### 4.1 自动化测试：`pytest` —— **22 passed**
+### 4.1 自动化测试：`pytest` —— **26 passed**
 
 ```bash
-/tmp/netlabel-venv/bin/python -m pytest tests/ -q
-# 22 passed in ~1.9s
+python -m pytest tests/ -q
+# 26 passed in ~2.7s
 ```
 
 - `tests/test_tare_solver.py`（10 项）：直接命中、三式循环派生半克值、
@@ -196,11 +226,17 @@ NETLABEL_SEED_DEMO=1 NETLABEL_ENABLE_ADMIN=1 \
   改件号导致 BX-1002 待复秤、恢复后换出新签；矛盾 PATCH 回滚；
   reconcile 幂等；`not_positive` 闸门；admin 开关；wipe 与 PUT/`/correct`/`/net-labels`
   别名；统计与 history。
+- `tests/test_merge.py`（4 项）：并箱成功保存三签号、两原箱退出且旧签留档、
+  已退出箱号再出签 409、每个箱号只参与一次并箱；超差/无现用签/箱号重复
+  均整单退回且签与并箱单不变；查单按当前空称复核——更正空称导致超差标
+  `pending_review/net_mismatch`、删除空称导致算不出标 `not_unique`、恢复后回到
+  `merged`，全程两原箱保持退出；列表过滤与待复核计数。
 
-### 4.2 真实服务端到端剧本：`scripts/demo.py` —— **47 项断言全部通过，退出码 0**
+### 4.2 真实服务端到端剧本：`scripts/demo.py` —— **87 项断言全部通过，退出码 0**
 
 用最终代码启动 uvicorn（`NETLABEL_SEED_DEMO=1 NETLABEL_ENABLE_ADMIN=1`）后执行
-`BASE_URL=http://127.0.0.1:8000 bash scripts/demo.sh`，关键实测输出：
+`BASE_URL=http://127.0.0.1:8000 bash scripts/demo.sh`（连续跑两遍均退出码 0），
+关键实测输出：
 
 ```
 ===== 步骤 6：更正 TC-A1 总重 1200 -> 1180 =====
@@ -215,11 +251,31 @@ NETLABEL_SEED_DEMO=1 NETLABEL_ENABLE_ADMIN=1 \
   ✅ BX-1002 重新换签，净重 10720（v3，经历待复秤后只认新签）
 ===== 步骤 12：TC-DUP 1180 更正为 500 与 TC-A1 矛盾 =====
   ✅ 矛盾更正返回 409；TC-DUP 保持 1180；BX-1001 现用签仍为 11320
-🎉 全部端到端断言通过（47/47）
+===== 步骤 13：并箱 BX-1001(11300g) + BX-1003(8200g) -> 新箱 BX-3000(19500g) =====
+  ✅ 并箱登记返回 201，状态 merged
+  ✅ 保存了三个签号（LBL-000001 / LBL-000003 / LBL-000004）
+  ✅ 净重差 0g 在允差 ±5g 内
+  ✅ BX-1001 / BX-1003 已退出且旧签留档
+  ✅ 已退出的原箱号再出签被拒（409 box_exited）
+===== 步骤 14：用已参与并箱的 BX-3000 再并一次 =====
+  ✅ 409 box_already_merged，冲突箱号 BX-3000
+===== 步骤 15：净重差 -13800g 远超允差 =====
+  ✅ 422 merge_net_mismatch；并箱单数量不变；三个箱的签照旧
+===== 步骤 16：无现用签的箱号作原箱 =====
+  ✅ 422 merge_label_missing；并箱单数量仍不变
+===== 步骤 17：更正 TC-B3 300 -> 200 后查单 =====
+  ✅ pending_review / net_mismatch；原箱合计 19400，差 100g
+  ✅ BX-1003 复核净重 8100g；仍可回查原单三签号；两原箱保持退出
+===== 步骤 18：删除 TC-B3 后查单 =====
+  ✅ pending_review / not_unique；该箱 computed=false
+===== 步骤 19：补回 T-B3=300 后查单 =====
+  ✅ 复核恢复 merged，差异回到 0g；两原箱仍保持退出
+🎉 全部端到端断言通过（87/87）
 ```
 
 另手工验证：`GET /docs` 返回 200（Swagger UI 资源正常引用）、
-`/openapi.json` 列出全部路由；`POST /api/admin/wipe` 真实清空并返回全 0 统计。
+`/openapi.json` 列出全部路由（含 `POST/GET /api/merges`、`GET /api/merges/{id}`、
+`POST /api/merges/{id}/recheck`）；`POST /api/admin/wipe` 真实清空并返回全 0 统计。
 
 ---
 
@@ -238,15 +294,16 @@ NETLABEL_SEED_DEMO=1 NETLABEL_ENABLE_ADMIN=1 \
 │   ├── database.py            # SQLite 连接、Schema、初始化、清库
 │   ├── schemas.py             # Pydantic 入参模型与 ApiError
 │   ├── tare_solver.py         # Fraction + RREF 唯一性求解与推导证书
-│   ├── services.py            # 事务、矛盾闸门、更正传播、换签/待复秤、清单
+│   ├── services.py            # 事务、矛盾闸门、更正传播、换签/待复秤、并箱
 │   └── seed.py                # 演示数据集与重置/清空
 ├── scripts/
-│   ├── demo.py                # 纯标准库端到端演示/自测（47 断言）
+│   ├── demo.py                # 纯标准库端到端演示/自测（87 断言）
 │   └── demo.sh                # demo.py 的壳
 └── tests/
     ├── conftest.py            # 每测试临时 SQLite + TestClient
     ├── test_tare_solver.py    # 求解器 10 项
-    └── test_api.py            # API 全流程 12 项
+    ├── test_api.py            # API 全流程 12 项
+    └── test_merge.py          # 并箱 4 项
 ```
 
 ## 6. 数据模型（SQLite）
@@ -257,7 +314,11 @@ NETLABEL_SEED_DEMO=1 NETLABEL_ENABLE_ADMIN=1 \
   件号 JSON、毛/空/净重精确字符串与数值列、`method=direct|derived`、
   `tare_certificate` JSON、`is_current`、`supersedes_id`）；
 - `reweigh_marks`：每箱一条待复秤标记（原因、说明、上一张有效签）；
-- `relabel_events`：出签/换签/待复秤流水（新旧签 ID、新旧净重/空重、触发来源、原因）。
+- `relabel_events`：出签/换签/待复秤流水（新旧签 ID、新旧净重/空重、触发来源、原因）；
+- `merges`：并箱单（`merge_no=MRG-xxxxxx`、状态 `merged|pending_review`、两原箱 + 新箱、
+  允差、三个签 ID/签号快照、三箱筐托/毛重/空重/净重快照、复核原因与说明、时间戳）；
+- `box_exits`：已退出的原箱号（指向并箱单与留档签，`role=source_a|source_b`）；
+- `merge_recheck_events`：并箱复核流水（状态/原因变化时追加，含三箱复核净重与差异）。
 
 ## 7. 余项与边界说明
 
@@ -275,5 +336,9 @@ NETLABEL_SEED_DEMO=1 NETLABEL_ENABLE_ADMIN=1 \
    `0.333333`），精确值见 `*_exact` 与证书。
 5. **并发**：SQLite + `BEGIN IMMEDIATE` 写事务 + `busy_timeout`，满足单工位/
    小规模并发；如未来多工位高并发可换 Postgres，业务层与 SQL 基本无关。
-6. 改动目前在工作区 `main` 分支未提交（按约定未主动 commit）；需要的话可按
+6. **并箱的口径**：并箱核对的“净重”始终取**登记时现用签上的精确净重**；查单复核则用
+   并箱时保存的筐托/毛重 + **当前空称**重算。复核只改并箱单状态与流水，**不会**替
+   原箱或新箱换签，也不会撤销原箱退出——待复核单仍可按 `merge_no` 回查三签快照。
+   超差阈值含等号：`|差| ≤ 允差` 即通过。并箱单目前不支持撤销/更正（可新增接口）。
+7. 改动目前在工作区 `main` 分支未提交（按约定未主动 commit）；需要的话可按
    提交规范另行提交。

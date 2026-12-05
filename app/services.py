@@ -14,7 +14,7 @@ from fractions import Fraction
 from typing import Any, Iterator
 
 from . import database
-from .schemas import LabelIssue, TareRecordCreate, TareRecordUpdate
+from .schemas import BoxMergeCreate, LabelIssue, TareRecordCreate, TareRecordUpdate
 from .tare_solver import (
     Equation,
     analyze_target,
@@ -454,12 +454,14 @@ def _reconcile_locked(
         counts[rep["outcome"]] = counts.get(rep["outcome"], 0) + 1
         items.append(rep)
 
+    merge_rechecks = _recheck_merges_locked(conn, trigger, tare_record_id)
     return {
         "trigger": trigger,
         "tare_record_id": tare_record_id,
         "checked_boxes": len(box_rows),
         "counts": counts,
         "items": items,
+        "merge_rechecks": merge_rechecks,
     }
 
 
@@ -562,10 +564,16 @@ def delete_record(
 
         raise ApiError(404, "tare_record_not_found", f"空称记录 #{record_id} 不存在")
     with tx(conn):
-        conn.execute("DELETE FROM tare_records WHERE id=?", (record_id,))
-        report = _reconcile_locked(
-            conn, trigger="tare_delete", tare_record_id=record_id
+        # 换签流水里对空称记录只是历史引用；删除记录时把引用置空，
+        # 避免外键约束阻止删除，同时保持流水本身可查。
+        conn.execute(
+            "UPDATE relabel_events SET tare_record_id=NULL WHERE tare_record_id=?",
+            (record_id,),
         )
+        conn.execute("DELETE FROM tare_records WHERE id=?", (record_id,))
+        # 记录已删除：后续核对事件不再引用该记录 ID（外键会拒绝悬空引用）。
+        report = _reconcile_locked(conn, trigger="tare_delete", tare_record_id=None)
+        report["deleted_tare_record_id"] = record_id
     return {"deleted": record_id, "ref": row["ref"]}, report
 
 
@@ -575,6 +583,14 @@ def delete_record(
 
 def issue_label(conn: sqlite3.Connection, payload: LabelIssue) -> dict[str, Any]:
     from .schemas import ApiError
+
+    if _box_exit(conn, payload.box_no) is not None:
+        raise ApiError(
+            409,
+            "box_exited",
+            f"箱号 {payload.box_no} 是并箱后已退出的原箱，不能再出签；"
+            "如需再出签请使用新箱号。",
+        )
 
     eqs = load_equations(conn)
     analysis = analyze_target(eqs, payload.items)
@@ -723,6 +739,30 @@ def current_box_label(conn: sqlite3.Connection, box_no: str) -> dict[str, Any] |
     ).fetchone()
     if row is not None:
         return {"status": "valid", "box_no": box_no, "label": label_to_dict(row)}
+    exit_row = _box_exit(conn, box_no)
+    if exit_row is not None:
+        lab = conn.execute(
+            "SELECT * FROM labels WHERE id=?", (exit_row["label_id"],)
+        ).fetchone()
+        merge = conn.execute(
+            "SELECT * FROM merges WHERE id=?", (exit_row["merge_id"],)
+        ).fetchone()
+        return {
+            "status": "exited",
+            "box_no": box_no,
+            "reason": "box_exited",
+            "message": (
+                f"箱号 {box_no} 已作为原箱并入新箱 "
+                f"{merge['box_c'] if merge is not None else '?'}"
+                f"（并箱单 {merge['merge_no'] if merge is not None else '?'}），已退出出签。"
+            ),
+            "merge_id": exit_row["merge_id"],
+            "merge_no": merge["merge_no"] if merge is not None else None,
+            "new_box_no": merge["box_c"] if merge is not None else None,
+            "role": exit_row["role"],
+            "exited_at": exit_row["exited_at"],
+            "archived_label": label_to_dict(lab) if lab is not None else None,
+        }
     mark = conn.execute(
         "SELECT * FROM reweigh_marks WHERE box_no=?", (box_no,)
     ).fetchone()
@@ -742,6 +782,569 @@ def current_box_label(conn: sqlite3.Connection, box_no: str) -> dict[str, Any] |
             "previous_label": prev,
         }
     return None
+
+
+# --------------------------------------------------------------------------- #
+# 并箱：两原箱 + 新箱
+# --------------------------------------------------------------------------- #
+
+MERGE_ROLES = ("a", "b", "c")
+MERGE_STATUS_OK = "merged"
+MERGE_STATUS_REVIEW = "pending_review"
+
+_REASON_TEXT = {
+    "system_inconsistent": "空称记录方程组互相矛盾，无法算出有效净重",
+    "not_unique": "组合空重无法由现有空称记录唯一算出",
+    "not_positive": "算出的组合空重不是正值，物理上不成立",
+    "exceeds_gross": "组合空重超过毛重，净重非正",
+}
+
+
+def _box_exit(conn: sqlite3.Connection, box_no: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM box_exits WHERE box_no=?", (box_no,)
+    ).fetchone()
+
+
+def _current_label_row(conn: sqlite3.Connection, box_no: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM labels WHERE box_no=? AND is_current=1", (box_no,)
+    ).fetchone()
+
+
+def _merge_row_for_box(conn: sqlite3.Connection, box_no: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM merges WHERE box_a=? OR box_b=? OR box_c=? "
+        "ORDER BY id DESC LIMIT 1",
+        (box_no, box_no, box_no),
+    ).fetchone()
+
+
+def _merge_no(merge_id: int) -> str:
+    return f"MRG-{merge_id:06d}"
+
+
+def _evaluate_box_snapshot(
+    eqs: list[Equation], items: list[str], gross: Fraction
+) -> tuple[Fraction | None, str | None]:
+    """用当前空称方程复核某箱：返回 (净重, 失败原因)。净重为 None 表示算不出有效值。"""
+    analysis = analyze_target(eqs, items)
+    if not analysis.system_consistent:
+        return None, "system_inconsistent"
+    if not analysis.unique or analysis.tare is None:
+        return None, "not_unique"
+    if analysis.tare <= 0:
+        return None, "not_positive"
+    if analysis.tare > gross:
+        return None, "exceeds_gross"
+    return gross - analysis.tare, None
+
+
+def _verify_merge(
+    conn: sqlite3.Connection, row: sqlite3.Row, eqs: list[Equation] | None = None
+) -> dict[str, Any]:
+    """按并箱时的筐托、毛重快照 + 当前空称，复核三箱净重与合计允差。"""
+    if eqs is None:
+        eqs = load_equations(conn)
+    tolerance = Fraction(row["tolerance_grams"])
+
+    boxes: dict[str, dict[str, Any]] = {}
+    nets: dict[str, Fraction | None] = {}
+    failure: str | None = None
+    for role in MERGE_ROLES:
+        box_no = row[f"box_{role}"]
+        items = json.loads(row[f"items_{role}"])
+        gross = Fraction(row[f"gross_{role}"])
+        net, reason = _evaluate_box_snapshot(eqs, items, gross)
+        nets[role] = net
+        if reason is not None and failure is None:
+            # 展示第一个算不出有效净重的原因（系统矛盾本身已足以说明）。
+            failure = reason
+        boxes[role] = {
+            "role": "source" if role in ("a", "b") else "new",
+            "box_no": box_no,
+            "label_id": row[f"label_{role}_id"],
+            "label_no": row[f"label_{role}_no"],
+            "items": items,
+            "gross_grams": grams_number(gross),
+            "gross_grams_exact": str(gross),
+            "registered_tare_grams": grams_number(Fraction(row[f"tare_{role}"])),
+            "registered_net_grams": grams_number(Fraction(row[f"net_{role}"])),
+            "current_tare_grams": (
+                grams_number(gross - net) if net is not None else None
+            ),
+            "current_net_grams": grams_number(net) if net is not None else None,
+            "computed": net is not None,
+            "reason": reason,
+        }
+
+    source_sum: Fraction | None = None
+    new_net: Fraction | None = None
+    difference: Fraction | None = None
+    if failure is None:
+        net_a, net_b, net_c = nets["a"], nets["b"], nets["c"]
+        assert net_a is not None and net_b is not None and net_c is not None
+        source_sum = net_a + net_b
+        new_net = net_c
+        difference = net_c - source_sum
+        if abs(difference) > tolerance:
+            failure = "net_mismatch"
+
+    if failure is None:
+        detail = (
+            f"复核通过：新箱净重 {grams_number(new_net)}g = 两原箱合计 "
+            f"{grams_number(source_sum)}g（差 {grams_number(difference)}g，"
+            f"允差 ±{grams_number(tolerance)}g 内）。"
+        )
+        status = MERGE_STATUS_OK
+    elif failure == "net_mismatch":
+        detail = (
+            f"超差：新箱净重 {grams_number(new_net)}g 与两原箱合计 "
+            f"{grams_number(source_sum)}g 相差 {grams_number(abs(difference))}g，"
+            f"超过允差 ±{grams_number(tolerance)}g，标待复核。"
+        )
+        status = MERGE_STATUS_REVIEW
+    else:
+        detail = (
+            f"{_REASON_TEXT.get(failure, failure)}，标待复核；"
+            "并箱单与三个原签仍可按原单回查。"
+        )
+        status = MERGE_STATUS_REVIEW
+
+    return {
+        "status": status,
+        "ok": failure is None,
+        "reason": failure,
+        "detail": detail,
+        "tolerance_grams": grams_number(tolerance),
+        "tolerance_grams_exact": str(tolerance),
+        "source_sum_grams": grams_number(source_sum) if source_sum is not None else None,
+        "source_sum_grams_exact": str(source_sum) if source_sum is not None else None,
+        "new_net_grams": grams_number(new_net) if new_net is not None else None,
+        "new_net_grams_exact": str(new_net) if new_net is not None else None,
+        "difference_grams": grams_number(difference) if difference is not None else None,
+        "difference_grams_exact": str(difference) if difference is not None else None,
+        "boxes": boxes,
+    }
+
+
+def _record_merge_recheck_locked(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    check: dict[str, Any],
+    trigger: str,
+) -> dict[str, Any]:
+    """把复核结果落库：状态/原因变化才追加流水事件。调用方须持有写事务。"""
+    merge_id = row["id"]
+    old_status = row["status"]
+    old_reason = row["review_reason"]
+    reason = check["reason"] if check["status"] == MERGE_STATUS_REVIEW else None
+    changed = old_status != check["status"] or old_reason != reason
+
+    if changed:
+        conn.execute(
+            "UPDATE merges SET status=?, review_reason=?, review_detail=?, "
+            "last_rechecked_at=datetime('now','localtime'), "
+            "updated_at=datetime('now','localtime') WHERE id=?",
+            (check["status"], reason, check["detail"], merge_id),
+        )
+        new_net = (
+            str(Fraction(check["new_net_grams_exact"]))
+            if check["new_net_grams_exact"] is not None else None
+        )
+        source_sum = (
+            str(Fraction(check["source_sum_grams_exact"]))
+            if check["source_sum_grams_exact"] is not None else None
+        )
+        difference = (
+            str(Fraction(check["difference_grams_exact"]))
+            if check["difference_grams_exact"] is not None else None
+        )
+        conn.execute(
+            """
+            INSERT INTO merge_recheck_events (
+                merge_id, trigger, status, reason, detail,
+                new_net_grams, source_sum_grams, difference_grams, tolerance_grams
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                merge_id,
+                trigger,
+                check["status"],
+                reason,
+                check["detail"],
+                new_net,
+                source_sum,
+                difference,
+                row["tolerance_grams"],
+            ),
+        )
+        # 并箱状态变化也反映到相关箱子的流水（换签清单按每箱最新事件汇总）。
+        if check["status"] == MERGE_STATUS_REVIEW:
+            for box_no, role, label_id in (
+                (row["box_a"], "a", row["label_a_id"]),
+                (row["box_b"], "b", row["label_b_id"]),
+                (row["box_c"], "c", row["label_c_id"]),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO relabel_events (
+                        box_no, outcome, trigger, tare_record_id, old_label_id,
+                        new_label_id, old_net_grams, new_net_grams,
+                        old_tare_grams, new_tare_grams, reason, message
+                    ) VALUES (?, 'merge_review', ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
+                    """,
+                    (
+                        box_no,
+                        trigger,
+                        label_id,
+                        f"merge:{reason}",
+                        f"并箱单 {row['merge_no']} 复核未通过（{reason}）：{check['detail']}",
+                    ),
+                )
+        elif old_status == MERGE_STATUS_REVIEW:
+            for box_no in (row["box_a"], row["box_b"], row["box_c"]):
+                conn.execute(
+                    """
+                    INSERT INTO relabel_events (
+                        box_no, outcome, trigger, tare_record_id, old_label_id,
+                        new_label_id, old_net_grams, new_net_grams,
+                        old_tare_grams, new_tare_grams, reason, message
+                    ) VALUES (?, 'merge_recovered', ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?)
+                    """,
+                    (box_no, trigger, f"并箱单 {row['merge_no']} 复核通过：{check['detail']}"),
+                )
+    else:
+        conn.execute(
+            "UPDATE merges SET last_rechecked_at=datetime('now','localtime') WHERE id=?",
+            (merge_id,),
+        )
+
+    return {
+        **check,
+        "merge_id": merge_id,
+        "merge_no": row["merge_no"],
+        "status_changed": changed,
+        "previous_status": old_status,
+        "previous_reason": old_reason,
+    }
+
+
+def _recheck_merges_locked(
+    conn: sqlite3.Connection,
+    trigger: str,
+    tare_record_id: int | None = None,
+) -> dict[str, Any]:
+    """空称记录变化后复核全部并箱单；刷新 last_rechecked_at 并在状态变化时落流水。"""
+    rows = conn.execute("SELECT * FROM merges ORDER BY id ASC").fetchall()
+    if not rows:
+        return {"checked": 0, "items": []}
+    eqs = load_equations(conn)
+    items: list[dict[str, Any]] = []
+    recovered = 0
+    marked = 0
+    for row in rows:
+        check = _verify_merge(conn, row, eqs)
+        rep = _record_merge_recheck_locked(conn, row, check, trigger)
+        if rep["status_changed"]:
+            if check["status"] == MERGE_STATUS_REVIEW:
+                marked += 1
+            else:
+                recovered += 1
+        items.append(rep)
+    return {
+        "checked": len(rows),
+        "marked_pending": marked,
+        "recovered": recovered,
+        "items": items,
+    }
+
+
+def merge_to_dict(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    check: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    tolerance = Fraction(row["tolerance_grams"])
+    data: dict[str, Any] = {
+        "id": row["id"],
+        "merge_no": row["merge_no"],
+        "status": row["status"],
+        "source_box_nos": [row["box_a"], row["box_b"]],
+        "new_box_no": row["box_c"],
+        "boxes": [row["box_a"], row["box_b"], row["box_c"]],
+        "tolerance_grams": grams_number(tolerance),
+        "tolerance_grams_exact": str(tolerance),
+        "registered": {
+            role: {
+                "box_no": row[f"box_{role}"],
+                "role": "source" if role in ("a", "b") else "new",
+                "label_id": row[f"label_{role}_id"],
+                "label_no": row[f"label_{role}_no"],
+                "items": json.loads(row[f"items_{role}"]),
+                "gross_grams": grams_number(Fraction(row[f"gross_{role}"])),
+                "gross_grams_exact": row[f"gross_{role}"],
+                "tare_grams": grams_number(Fraction(row[f"tare_{role}"])),
+                "tare_grams_exact": row[f"tare_{role}"],
+                "net_grams": grams_number(Fraction(row[f"net_{role}"])),
+                "net_grams_exact": row[f"net_{role}"],
+            }
+            for role in MERGE_ROLES
+        },
+        "review_reason": row["review_reason"],
+        "review_detail": row["review_detail"],
+        "last_rechecked_at": row["last_rechecked_at"],
+        "exited_boxes": [row["box_a"], row["box_b"]],
+        "source_boxes_exited": True,
+        "new_box_active": True,
+        "unique_box_rule": "每个箱号只能参与一次并箱",
+        "note": row["note"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    if check is not None:
+        data["current_check"] = check
+    return data
+
+
+def merge_boxes(conn: sqlite3.Connection, payload: BoxMergeCreate) -> dict[str, Any]:
+    """登记并箱：先整单校验（不满足则库不发生变化），再同一写事务内登记并退出原箱。"""
+    from .schemas import ApiError
+
+    a, b = payload.source_box_nos
+    c = payload.new_box_no
+    boxes = (a, b, c)
+    tolerance = fraction_from_grams(payload.net_tolerance_grams)
+
+    # ---- 闸门：全部通过后才开写事务，失败则整单退回、此前签与并箱单照旧。 ----
+    for box in boxes:
+        if _box_exit(conn, box) is not None:
+            raise ApiError(
+                409,
+                "box_exited",
+                f"箱号 {box} 是已并箱退出的原箱，不能再参与并箱。",
+                box_no=box,
+            )
+        if _current_label_row(conn, box) is None:
+            raise ApiError(
+                422,
+                "merge_label_missing",
+                f"箱号 {box} 没有现用签，无法按登记时现用签的精确净重核对并箱。",
+                box_no=box,
+            )
+        existing = _merge_row_for_box(conn, box)
+        if existing is not None:
+            raise ApiError(
+                409,
+                "box_already_merged",
+                f"箱号 {box} 已参与过并箱单 {existing['merge_no']}；每个箱号只能参与一次并箱。",
+                box_no=box,
+                merge_id=existing["id"],
+                merge_no=existing["merge_no"],
+            )
+
+    label_rows = {box: _current_label_row(conn, box) for box in boxes}
+    nets = {box: Fraction(label_rows[box]["net_grams"]) for box in boxes}
+    diff = nets[c] - (nets[a] + nets[b])
+    if abs(diff) > tolerance:
+        raise ApiError(
+            422,
+            "merge_net_mismatch",
+            f"新箱 {c} 净重 {grams_number(nets[c])}g 与两原箱合计 "
+            f"{grams_number(nets[a] + nets[b])}g 相差 {grams_number(abs(diff))}g，"
+            f"超过允差 ±{grams_number(tolerance)}g，并箱整单退回；"
+            "原签与既有并箱单均照旧。",
+            new_net_grams=grams_number(nets[c]),
+            source_sum_grams=grams_number(nets[a] + nets[b]),
+            difference_grams=grams_number(diff),
+            tolerance_grams=grams_number(tolerance),
+        )
+
+    with tx(conn):
+        # 事务内复核一次，避免并发下箱号/签已变化。
+        for box in boxes:
+            if _box_exit(conn, box) is not None or _current_label_row(conn, box) is None:
+                raise ApiError(
+                    409,
+                    "merge_conflict",
+                    f"并箱登记时箱号 {box} 的现用签已变化，本次并箱退回。",
+                    box_no=box,
+                )
+            if _merge_row_for_box(conn, box) is not None:
+                raise ApiError(
+                    409,
+                    "box_already_merged",
+                    f"箱号 {box} 已参与过并箱，本次并箱退回。",
+                    box_no=box,
+                )
+        label_rows = {box: _current_label_row(conn, box) for box in boxes}
+        nets = {box: Fraction(label_rows[box]["net_grams"]) for box in boxes}
+        diff = nets[c] - (nets[a] + nets[b])
+        if abs(diff) > tolerance:
+            raise ApiError(
+                422,
+                "merge_net_mismatch",
+                f"并箱登记时净重差 {grams_number(diff)}g 超出允差，本次并箱退回。",
+                difference_grams=grams_number(diff),
+                tolerance_grams=grams_number(tolerance),
+            )
+
+        merge_id = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM merges").fetchone()[0]
+        merge_no = _merge_no(merge_id)
+        conn.execute(
+            """
+            INSERT INTO merges (
+                id, merge_no, status, box_a, box_b, box_c, tolerance_grams,
+                label_a_id, label_b_id, label_c_id,
+                label_a_no, label_b_no, label_c_no,
+                items_a, items_b, items_c,
+                gross_a, gross_b, gross_c, tare_a, tare_b, tare_c,
+                net_a, net_b, net_c, note
+            ) VALUES (?, ?, 'merged', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                merge_id,
+                merge_no,
+                a,
+                b,
+                c,
+                str(tolerance),
+                label_rows[a]["id"],
+                label_rows[b]["id"],
+                label_rows[c]["id"],
+                label_rows[a]["label_no"],
+                label_rows[b]["label_no"],
+                label_rows[c]["label_no"],
+                label_rows[a]["item_ids"],
+                label_rows[b]["item_ids"],
+                label_rows[c]["item_ids"],
+                label_rows[a]["gross_grams"],
+                label_rows[b]["gross_grams"],
+                label_rows[c]["gross_grams"],
+                label_rows[a]["tare_grams"],
+                label_rows[b]["tare_grams"],
+                label_rows[c]["tare_grams"],
+                label_rows[a]["net_grams"],
+                label_rows[b]["net_grams"],
+                label_rows[c]["net_grams"],
+                payload.note or "",
+            ),
+        )
+
+        # 两原箱退出：现用签留档（is_current=0），登记退出箱号，清掉任何待复秤标记。
+        for role, box in (("source_a", a), ("source_b", b)):
+            lab = label_rows[box]
+            conn.execute(
+                "UPDATE labels SET is_current=0 WHERE box_no=? AND is_current=1", (box,)
+            )
+            conn.execute("DELETE FROM reweigh_marks WHERE box_no=?", (box,))
+            conn.execute(
+                """
+                INSERT INTO box_exits (box_no, merge_id, label_id, role)
+                VALUES (?, ?, ?, ?)
+                """,
+                (box, merge_id, lab["id"], role),
+            )
+            conn.execute(
+                """
+                INSERT INTO relabel_events (
+                    box_no, outcome, trigger, tare_record_id, old_label_id,
+                    new_label_id, old_net_grams, new_net_grams,
+                    old_tare_grams, new_tare_grams, reason, message
+                ) VALUES (?, 'merged_out', 'merge', NULL, ?, NULL, ?, NULL, ?, NULL, 'box_exited', ?)
+                """,
+                (
+                    box,
+                    lab["id"],
+                    lab["net_grams"],
+                    lab["tare_grams"],
+                    f"并箱退出：并入新箱 {c}（并箱单 {merge_no}，签 {lab['label_no']} 留档）。",
+                ),
+            )
+
+        # 新箱保留现用签；记录并入事件。
+        lab_c = label_rows[c]
+        conn.execute(
+            """
+            INSERT INTO relabel_events (
+                box_no, outcome, trigger, tare_record_id, old_label_id,
+                new_label_id, old_net_grams, new_net_grams,
+                old_tare_grams, new_tare_grams, reason, message
+            ) VALUES (?, 'merge_in', 'merge', NULL, NULL, ?, NULL, ?, NULL, ?, 'merged_sources', ?)
+            """,
+            (
+                c,
+                lab_c["id"],
+                lab_c["net_grams"],
+                lab_c["tare_grams"],
+                f"新箱登记并箱：原箱 {a}、{b} 并入（并箱单 {merge_no}，"
+                f"合计 {grams_number(nets[a] + nets[b])}g，允差 ±{grams_number(tolerance)}g）。",
+            ),
+        )
+
+        check = _verify_merge(conn, conn.execute(
+            "SELECT * FROM merges WHERE id=?", (merge_id,)).fetchone())
+        _record_merge_recheck_locked(conn, conn.execute(
+            "SELECT * FROM merges WHERE id=?", (merge_id,)).fetchone(), check, "merge_create")
+
+    return get_merge(conn, merge_id)  # type: ignore[return-value]
+
+
+def get_merge(
+    conn: sqlite3.Connection, merge_id: int, recheck: bool = True
+) -> dict[str, Any] | None:
+    """查并箱单；默认用当前空称 + 并箱时筐托/毛重现场复核，并按结果刷新/标记状态。"""
+    row = conn.execute("SELECT * FROM merges WHERE id=?", (merge_id,)).fetchone()
+    if row is None:
+        return None
+    check = _verify_merge(conn, row)
+    if recheck:
+        with tx(conn):
+            row = conn.execute("SELECT * FROM merges WHERE id=?", (merge_id,)).fetchone()
+            check = _verify_merge(conn, row)
+            check = _record_merge_recheck_locked(conn, row, check, "query")
+            row = conn.execute("SELECT * FROM merges WHERE id=?", (merge_id,)).fetchone()
+    return merge_to_dict(conn, row, check)
+
+
+def get_merge_by_no(
+    conn: sqlite3.Connection, merge_no: str, recheck: bool = True
+) -> dict[str, Any] | None:
+    row = conn.execute("SELECT id FROM merges WHERE merge_no=?", (merge_no,)).fetchone()
+    return get_merge(conn, row["id"], recheck=recheck) if row is not None else None
+
+
+def list_merges(
+    conn: sqlite3.Connection,
+    box_no: str | None = None,
+    status: str | None = None,
+) -> dict[str, Any]:
+    sql = "SELECT * FROM merges"
+    where: list[str] = []
+    params: list[Any] = []
+    if box_no:
+        where.append("(box_a=? OR box_b=? OR box_c=?)")
+        params.extend([box_no, box_no, box_no])
+    if status:
+        where.append("status=?")
+        params.append(status)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC"
+    rows = conn.execute(sql, params).fetchall()
+    items = [merge_to_dict(conn, r, _verify_merge(conn, r)) for r in rows]
+    pending = conn.execute(
+        "SELECT COUNT(*) AS c FROM merges WHERE status='pending_review'"
+    ).fetchone()["c"]
+    return {
+        "total": len(items),
+        "pending_review": pending,
+        "items": items,
+    }
+
+
+def recheck_merge(conn: sqlite3.Connection, merge_id: int) -> dict[str, Any] | None:
+    return get_merge(conn, merge_id, recheck=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -808,7 +1411,17 @@ def relabel_list(
     return {
         "mode": "latest_per_box",
         "summary": summary,
+        "merge_summary": {
+            "merge_review": sum(1 for it in items if it["outcome"] == "merge_review"),
+            "merge_recovered": sum(
+                1 for it in items if it["outcome"] == "merge_recovered"),
+            "merge_in": sum(1 for it in items if it["outcome"] == "merge_in"),
+            "merged_out": sum(1 for it in items if it["outcome"] == "merged_out"),
+        },
         "pending_boxes": pending_boxes,
+        "merges_pending_review": conn.execute(
+            "SELECT COUNT(*) FROM merges WHERE status='pending_review'"
+        ).fetchone()[0],
         "current_labels": current_labels,
         "total_boxes_in_list": len(items),
         "items": items,
@@ -829,4 +1442,10 @@ def stats(conn: sqlite3.Connection) -> dict[str, Any]:
         "current_labels": count("SELECT COUNT(*) FROM labels WHERE is_current=1"),
         "pending_reweigh_boxes": count("SELECT COUNT(*) FROM reweigh_marks"),
         "relabel_events": count("SELECT COUNT(*) FROM relabel_events"),
+        "merges": count("SELECT COUNT(*) FROM merges"),
+        "merges_pending_review": count(
+            "SELECT COUNT(*) FROM merges WHERE status='pending_review'"
+        ),
+        "exited_boxes": count("SELECT COUNT(*) FROM box_exits"),
+        "merge_recheck_events": count("SELECT COUNT(*) FROM merge_recheck_events"),
     }

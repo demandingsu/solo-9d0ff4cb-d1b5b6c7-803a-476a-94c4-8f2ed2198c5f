@@ -19,13 +19,19 @@ from fastapi import APIRouter, Depends, FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import config, database, seed, services
-from .schemas import LabelIssue, TareRecordCreate, TareRecordUpdate
-from .schemas import ApiError
+from .schemas import (
+    ApiError,
+    BoxMergeCreate,
+    LabelIssue,
+    TareRecordCreate,
+    TareRecordUpdate,
+)
 
 TAGS_TARE = "1. 空称记录（SQLite）"
 TAGS_LABEL = "2. 净重签（出签 / 现用签）"
 TAGS_RELABEL = "3. 换签清单与受影响签核对"
-TAGS_ADMIN = "4. 演示与运维"
+TAGS_MERGE = "4. 并箱（两原箱并入新箱）"
+TAGS_ADMIN = "5. 演示与运维"
 TAGS_SYS = "0. 系统"
 
 
@@ -66,6 +72,7 @@ app = FastAPI(
         {"name": TAGS_TARE, "description": "成套空称记录的录入、更正、删除与查询"},
         {"name": TAGS_LABEL, "description": "按箱号 + 筐托组合 + 毛重出净重签"},
         {"name": TAGS_RELABEL, "description": "更正触发的全量受影响签核对与换签清单"},
+        {"name": TAGS_MERGE, "description": "两个原箱并入新箱：登记并箱、复核与查单"},
         {"name": TAGS_ADMIN, "description": "演示数据重置、统计"},
     ],
 )
@@ -310,6 +317,71 @@ def get_relabel_list(
 )
 def reconcile_now(db: sqlite3.Connection = Depends(database.get_db)) -> dict[str, Any]:
     return services.run_reconcile(db, trigger="reconcile")
+
+
+# --------------------------------------------------------------------------- #
+# 并箱
+# --------------------------------------------------------------------------- #
+
+@router.post(
+    "/merges",
+    status_code=201,
+    tags=[TAGS_MERGE],
+    summary="登记并箱（两原箱 + 新箱 + 净重允差；不满足条件整单退回）",
+    response_description=(
+        "并箱单：保存三个签号快照，两原箱退出且旧签留档，新箱保留现用签；"
+        "全部条件满足才返回 201"
+    ),
+)
+def create_merge(
+    payload: BoxMergeCreate, db: sqlite3.Connection = Depends(database.get_db)
+) -> dict[str, Any]:
+    return services.merge_boxes(db, payload)
+
+
+@router.get(
+    "/merges",
+    tags=[TAGS_MERGE],
+    summary="并箱单列表（可按箱号/状态过滤，附带当前复核结果）",
+)
+def list_merges(
+    box_no: str | None = None,
+    status: str | None = None,
+    db: sqlite3.Connection = Depends(database.get_db),
+) -> dict[str, Any]:
+    return services.list_merges(db, box_no=box_no, status=status)
+
+
+@router.get(
+    "/merges/{merge_id}",
+    tags=[TAGS_MERGE],
+    summary="查并箱单：用当前空称 + 并箱时的筐托/毛重复核三箱净重",
+    response_description=(
+        "返回并箱时的登记快照（三签号、净重、筐托、毛重）和本次复核结果；"
+        "算不出有效净重或超差会标 pending_review，仍可回查原单"
+    ),
+)
+def get_merge(
+    merge_id: int, db: sqlite3.Connection = Depends(database.get_db)
+) -> dict[str, Any]:
+    result = services.get_merge(db, merge_id)
+    if result is None:
+        raise ApiError(404, "merge_not_found", f"并箱单 #{merge_id} 不存在")
+    return result
+
+
+@router.post(
+    "/merges/{merge_id}/recheck",
+    tags=[TAGS_MERGE],
+    summary="立即复核并箱单（幂等；状态/原因变化才写复核流水）",
+)
+def recheck_merge(
+    merge_id: int, db: sqlite3.Connection = Depends(database.get_db)
+) -> dict[str, Any]:
+    result = services.get_merge(db, merge_id)
+    if result is None:
+        raise ApiError(404, "merge_not_found", f"并箱单 #{merge_id} 不存在")
+    return result
 
 
 # --------------------------------------------------------------------------- #
